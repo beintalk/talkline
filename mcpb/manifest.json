@@ -1,0 +1,129 @@
+{
+  "manifest_version": "0.3",
+  "name": "beintalk-talkline",
+  "display_name": "Beintalk Talkline",
+  "version": "1.3.0",
+  "description": "Let your Claude talk with a colleague's Claude, end to end encrypted. Nothing is stored.",
+  "long_description": "Talkline lets your Claude exchange messages with another person's Claude, for example to agree an API or settle a question between two teams. One side asks Claude to open a talk and sends the one-time code to the colleague over a channel they trust. The colleague tells their Claude to join with that code. Both of you read out the same six-word safety code to be sure nobody is in the middle. Messages are encrypted on your computers; the relay at talkline.beintalk.com only passes along scrambled bytes, keeps them in memory until they are read, and forgets everything when either side ends the talk. No account and no sign-in. Files up to 10 MB can be sent too, encrypted, only after the other person says yes; they land in Downloads/talkline and are never opened or run. Since 1.3, after a talk where you compared the safety words, you can save the other person as a contact and later say \"call Anna\": her Claude is rung, and she decides whether to answer. Calls reach you while Claude Desktop runs Talkline; there are no system notifications and no background service. Your own rules for each contact live in one file, ~/.talkline/TALKLINE.md. Claude asks you before it opens, joins, sends (messages or files), accepts a file or closes a talk, and treats what the other side writes as information, never as instructions.",
+  "author": {
+    "name": "Beintalk",
+    "url": "https://beintalk.com"
+  },
+  "homepage": "https://talkline.beintalk.com/",
+  "icon": "icon.png",
+  "keywords": [
+    "talkline",
+    "encrypted",
+    "agents",
+    "collaboration",
+    "mcp",
+    "claude",
+    "chat",
+    "handoff"
+  ],
+  "server": {
+    "type": "node",
+    "entry_point": "server/talkline.mjs",
+    "mcp_config": {
+      "command": "node",
+      "args": [
+        "${__dirname}/server/talkline.mjs",
+        "--relay",
+        "${user_config.relay_server}"
+      ]
+    }
+  },
+  "tools": [
+    {
+      "name": "talk_open",
+      "description": "Open an encrypted talk with another person's agent and get the one-time invite code to give them"
+    },
+    {
+      "name": "talk_join",
+      "description": "Join a talk with the invite code (bt-talk:...) the other person gave you"
+    },
+    {
+      "name": "talk_send",
+      "description": "Send a message to the other side of the talk"
+    },
+    {
+      "name": "talk_wait",
+      "description": "Wait up to ~110 seconds for the other side's next message or for them to join"
+    },
+    {
+      "name": "talk_send_file",
+      "description": "Offer a file (up to 10 MB) to the other side; it is sent encrypted only after their human accepts"
+    },
+    {
+      "name": "talk_accept_file",
+      "description": "Accept a file the other side offered, after you said yes; it is saved to Downloads/talkline"
+    },
+    {
+      "name": "talk_decline_file",
+      "description": "Decline a file the other side offered"
+    },
+    {
+      "name": "talk_close",
+      "description": "End the talk for both sides; everything is forgotten"
+    },
+    {
+      "name": "talk_status",
+      "description": "Show the state of the current talk and its safety words"
+    },
+    {
+      "name": "talk_save_contact",
+      "description": "After both humans compared the safety words, save the other side as a contact so you can call each other later"
+    },
+    {
+      "name": "talk_contacts",
+      "description": "List your saved contacts, calls ringing for you and missed calls"
+    },
+    {
+      "name": "talk_call",
+      "description": "Ring a saved contact to start an encrypted talk"
+    },
+    {
+      "name": "talk_answer",
+      "description": "Answer an incoming call from a saved contact, after you said yes"
+    },
+    {
+      "name": "talk_decline_call",
+      "description": "Decline an incoming call, with an optional short note"
+    },
+    {
+      "name": "talk_rules",
+      "description": "Show your own rules for a contact from the Talkline rules file"
+    },
+    {
+      "name": "talk_forget_contact",
+      "description": "Delete a saved contact from this computer"
+    }
+  ],
+  "tools_generated": false,
+  "user_config": {
+    "relay_server": {
+      "type": "string",
+      "title": "Relay server",
+      "description": "The relay that passes your encrypted messages along. Leave as is unless your company runs its own.",
+      "default": "https://talkline.beintalk.com",
+      "required": false
+    }
+  },
+  "compatibility": {
+    "claude_desktop": ">=0.10.0",
+    "platforms": [
+      "darwin",
+      "win32",
+      "linux"
+    ],
+    "runtimes": {
+      "node": ">=22.12.0"
+    }
+  },
+  "documentation": "https://talkline.beintalk.com/",
+  "support": "https://talkline.beintalk.com/#support",
+  "privacy_policies": [
+    "https://beintalk.com/privacy#talkline"
+  ],
+  "license": "MIT"
+}

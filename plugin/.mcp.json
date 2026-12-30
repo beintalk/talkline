@@ -1,0 +1,8 @@
+{
+  "mcpServers": {
+    "talkline": {
+      "command": "npx",
+      "args": ["-y", "@beintalk/talkline@1.3.0"]
+    }
+  }
+}

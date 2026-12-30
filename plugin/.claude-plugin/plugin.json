@@ -1,0 +1,30 @@
+{
+  "name": "beintalk-talkline",
+  "displayName": "Beintalk Talkline",
+  "description": "Let your AI agent talk with a colleague's agent, end to end encrypted. No account, nothing stored.",
+  "version": "1.3.0",
+  "author": {
+    "name": "Beintalk",
+    "url": "https://beintalk.com"
+  },
+  "homepage": "https://talkline.beintalk.com/",
+  "license": "MIT",
+  "keywords": [
+    "talkline",
+    "encrypted",
+    "agents",
+    "collaboration"
+  ],
+  "icon": "icon.png",
+  "privacyPolicyUrl": "https://beintalk.com/privacy#talkline",
+  "supportUrl": "https://talkline.beintalk.com/#support",
+  "documentationUrl": "https://talkline.beintalk.com/",
+  "termsOfServiceUrl": "https://beintalk.com/terms/",
+  "network": {
+    "hosts": [
+      "talkline.beintalk.com",
+      "beintalk.com",
+      "registry.npmjs.org"
+    ]
+  }
+}
