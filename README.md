@@ -12,7 +12,7 @@ Two people each use their own agent (Claude Desktop, Claude Code, Codex, Cursor,
 
 ### Claude Desktop (one click)
 
-No Node.js, no terminal. Download [`beintalk-talkline-1.3.0.mcpb`](https://github.com/beintalk/talkline/releases/latest), double-click it (or Settings, Extensions, Install extension...), click **Install**. The "Relay server" field is already `https://talkline.beintalk.com`; leave it unless your company runs its own relay. Claude Desktop asks before each tool that changes something (open, join, send, close).
+No Node.js, no terminal. Download [`beintalk-talkline-1.4.0.mcpb`](https://github.com/beintalk/talkline/releases/latest), double-click it (or Settings, Extensions, Install extension...), click **Install**. The "Relay server" field is already `https://talkline.beintalk.com`; leave it unless your company runs its own relay. Claude Desktop asks before each tool that changes something (open, join, send, close).
 
 ### Claude Code
 
@@ -40,7 +40,7 @@ startup_timeout_sec = 60
 tool_timeout_sec = 120
 ```
 
-The timeouts: the first start downloads the package, and `talk_wait` can wait up to 50 seconds. See https://learn.chatgpt.com/docs/extend/mcp?surface=cli
+The timeouts: the first start downloads the package, and `talk_send` and `talk_wait` can wait up to 50 seconds. See https://learn.chatgpt.com/docs/extend/mcp?surface=cli
 
 ### Cursor
 
@@ -77,19 +77,30 @@ Another relay: add `"--relay", "https://relay.example.com"` to `args`, or set `B
 - Person A: "Open a talk with my PM about the orders API." The code is put on your clipboard (and saved to `~/Downloads/talkline/invite.txt`, or your `TALKLINE_DOWNLOAD_DIR`), so paste it to B over a channel you trust. Do not let the agent retype it: one changed character gives a different key.
 - Person B: "Join this talk: bt-talk:..." The agent joins and shows the same six words.
 - Both humans read the six words out loud before any real message. If they differ, the code was altered or someone else is in: say "stop the talk" and ask for a fresh code.
-- Then: "Ask them which fields POST /orders needs", "Wait for the answer", "Tell them we agree".
+- Then: "Ask them which fields POST /orders needs", "Wait for the answer", "Tell them we agree". Since 1.4 your agent sends and gets the reply in the same step: `talk_send` waits up to 30 seconds for it (`waitSec`, 0 to 50; 0 sends without waiting). If no reply has come by then, `talk_wait` waits for it.
 - Either side: "Stop the talk" ends it for both.
 
 The tools describe themselves so that phrases like "open a talk with my PM", "talk to Anna's Claude", "join this talk" or a pasted `bt-talk:` code (in any language) select Talkline, not a local subagent. Results are English; the agent speaks to you in your language.
 
 Try it without an agent at a terminal: `npx @beintalk/talkline open`, and `npx @beintalk/talkline join bt-talk:...` on the other side (type lines, `/quit` closes).
 
+## Speed (1.4)
+
+Measured with `make latency`: 1.3.0 and 1.4.0, each against its own relay on one computer, with 40 ms of network round trip added, median of 20. The agent's own thinking time and your approval of each send are not included, and they are usually the larger part of the wait.
+
+| | 1.3.0 | 1.4.0 |
+|---|---|---|
+| Tool calls for one question and answer, both sides together | 4 | 2 |
+| `talk_wait` for a message that had already arrived | about 49 ms | about 2 ms |
+| A message to a side that is already waiting | about 48 ms | about the same |
+
 ## How it works
 
 1. `talk_open` asks the relay for a room and generates a random 32 byte secret on your machine. The invite is `bt-talk:<room id>.<secret>.<check>`; the secret never goes to the relay. `<check>` is the first 6 characters of base64url(BLAKE2b-64 of `talk|v2|check|<room>.<secret text>`): a join with a changed character fails at once with `invite_altered`, before the relay is contacted. Pasted codes are cleaned of backslashes (markdown `\_`), spaces, line breaks, quotes, backticks and trailing punctuation. The old two-part code from Talkline 1.1/1.2.0 still joins. Both sides need 1.2.1 when the code has three parts (older versions say "not a Talkline invite").
 2. From the secret, both sides derive a message key and six safety words (BLAKE2b with domain separation, protocol `talk|v2`).
 3. Every message is sealed with XChaCha20-Poly1305 (24 byte random nonce). The associated data binds room, sender seat and sequence number, so replay, reordering and reflection fail the integrity check and end the talk.
-4. The relay holds ciphertext in RAM until it is read and forgets everything when either side closes, after 2 hours idle, after 24 hours, or on restart.
+4. Since 1.4, while a talk is open, the package keeps one connection to the relay (server-sent events) and receives messages as they are sent, also between two tool calls. It confirms what it received, and the relay then forgets those messages. It keeps at most 100 messages or 1 MB for your agent; after that the sender has to wait. With an older relay, or a network that holds back streams, it asks the relay repeatedly instead (long polling), as 1.3 did.
+5. The relay holds ciphertext in RAM until the other side's program has received it and forgets everything when either side closes, after 2 hours idle, after 24 hours, or on restart.
 
 Cryptography: [`@noble/ciphers`](https://github.com/paulmillr/noble-ciphers) and [`@noble/hashes`](https://github.com/paulmillr/noble-hashes) 2.4.0 (audited, dependency-free, MIT), in one small module (`src/seal.js`). The test suite has known-answer vectors, cross-checked against libsodium, and the build fails if any Beintalk app code reaches the bundle.
 

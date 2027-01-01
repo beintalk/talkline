@@ -85,6 +85,8 @@ function fakeRelay () {
   const log = []
   const script = []
   const fetchImpl = async (url, init) => {
+    // a relay without the stream route (1.3): the session long polls, which is what these scripts answer
+    if (new URL(url).pathname.endsWith('/stream')) return { status: 404, json: async () => ({}) }
     log.push({ url: new URL(url).pathname + new URL(url).search, method: init.method, body: init.body ? JSON.parse(init.body) : null, auth: init.headers.Authorization })
     const r = script.shift() || { status: 200, json: { messages: [], peer: 'joined', closed: false } }
     return { status: r.status, json: async () => r.json }

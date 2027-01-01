@@ -9,7 +9,7 @@
       "name": "beintalk-talkline",
       "source": "./plugin",
       "description": "Let your AI agent talk with a colleague's agent, end to end encrypted. No account, nothing stored.",
-      "version": "1.3.0"
+      "version": "1.4.0"
     }
   ],
   "description": "Beintalk plugins for Claude Code"

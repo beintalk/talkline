@@ -17,11 +17,11 @@ Needs Node.js 22.12 or newer.
 2. "Join this talk: bt-talk:..." on the other person's computer. Both of you now see the same six words. Compare them, then: "Ask them which fields POST /orders needs, and wait for the answer."
 3. "Send them docs/orders.md." Claude offers the file. It is sent only after the other person says yes.
 
-To try it alone, open a second terminal and run `npx -y @beintalk/talkline@1.3.0 join bt-talk:...` with the code from Claude. Type lines there to answer, and `/quit` to end.
+To try it alone, open a second terminal and run `npx -y @beintalk/talkline@1.4.0 join bt-talk:...` with the code from Claude. Type lines there to answer, and `/quit` to end.
 
 ## What this plugin runs, sends and stores
 
-- **One local MCP server**, `npx -y @beintalk/talkline@1.3.0`. The version is pinned and the code comes from npm. Its source is in this repository (`src/`), readable and not minified.
+- **One local MCP server**, `npx -y @beintalk/talkline@1.4.0`. The version is pinned and the code comes from npm. Its source is in this repository (`src/`), readable and not minified.
 - **Two hooks**, `SessionStart` and `UserPromptSubmit`, both `hooks/calls.mjs`. They read `~/.talkline/rings.json` and remember in `~/.talkline/hook-state.json` which calls were already shown. They do not read your prompt and do not use the network. If a saved contact is calling, or called while you were away, they tell Claude so that it can ask you. Without contacts they print nothing.
 - **Network:** `registry.npmjs.org` for the package, and the relay `talkline.beintalk.com`. The relay gets encrypted messages and files. It can see that a talk exists, two IP addresses, sizes and times. It never gets the key, so we cannot read the content.
 - **On your computer:** the invite code goes to your clipboard and to `~/Downloads/talkline/invite.txt`. Files you accept go to the same folder. Contacts, their keys and your rules are kept in `~/.talkline`, only if you use contacts.

@@ -48,7 +48,7 @@ if (watchOn && loadContacts(process.env).length) watcher.start()
 const handle = serveStdio(() => {
   const server = new McpServer({ name: 'beintalk-talkline', title: TALK_NAME, version: VERSION }, { instructions: dynamicInstructions(TALK_INSTRUCTIONS, process.env), capabilities: { tools: {} } })
   for (const tool of talkTools(() => talk)) {
-    server.registerTool(tool.name, { title: tool.title, description: tool.description, inputSchema: tool.input, annotations: { ...tool.annotations, title: tool.title } }, (args) => runTalkTool(tool, args))
+    server.registerTool(tool.name, { title: tool.title, description: tool.description, inputSchema: tool.input, annotations: { ...tool.annotations, title: tool.title } }, (args, ctx) => runTalkTool(tool, args, { signal: ctx?.mcpReq?.signal }))
   }
   return server
 }, { onerror: (e) => err(`beintalk-talkline: ${e && e.message ? e.message : e}`) })

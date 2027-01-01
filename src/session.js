@@ -9,10 +9,18 @@ import { findSecret } from './secrets.js'
 import { sanitize } from './hygiene.js'
 import { TalkError } from './errors.js'
 import { normalizeServer, USER_AGENT } from './config.js'
+import { RoomStream } from './stream.js'
 
 export const MAX_TEXT_BYTES = 16 * 1024
 const MAX_PENDING_OFFERS = 5
+// What the background reader keeps for the agent. Over it, it stops reading and acking, so the relay's queue limit pushes back.
+export const READER_LIMITS = Object.freeze({ maxEvents: 100, maxBytes: 1024 * 1024 })
+const WAIT_CAP_MS = 50_000
+const NO_ANSWER_SLACK_MS = 50 // the ring's timer fires just after its time is up
+const JOIN_SETTLE_MS = 1000 // after a join, wait this long for the hello so that one result carries both
+const ACK_RETRY = Object.freeze({ tries: 6, baseMs: 500, maxMs: 5000 })
 const LIVE_OUT = new Set(['offered', 'sending', 'awaiting_ack'])
+const OWN_ENDINGS = new Set(['no_answer', 'declined', 'cancelled']) // outcomes of an outgoing call that we end
 const deferred = () => { const d = {}; d.promise = new Promise((resolve) => { d.resolve = resolve }); return d }
 function withTimeout (promise, ms) {
   let timer
@@ -28,17 +36,23 @@ export function talkServer (flag, env = process.env) {
 
 export class TalkSession {
   /** opts: server (origin), fetchImpl, env, sleep, offerTimeoutMs (wait for accept), ackTimeoutMs, stallMs (give up when the relay stays full) */
-  constructor ({ server, fetchImpl = globalThis.fetch, env = process.env, sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms)), offerTimeoutMs = 15 * 60_000, ackTimeoutMs = 60_000, stallMs = 180_000, declineGraceMs = 15_000 } = {}) {
+  constructor ({ server, fetchImpl = globalThis.fetch, env = process.env, sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms)), offerTimeoutMs = 15 * 60_000, ackTimeoutMs = 60_000, stallMs = 180_000, declineGraceMs = 15_000, stream = true, streamLimits = {}, readerLimits = {} } = {}) {
     this.server = server || DEFAULT_TALK_SERVER
     this.fetch = fetchImpl
     this.env = env
     this.sleep = sleep
     this.opts = { offerTimeoutMs, ackTimeoutMs, stallMs, declineGraceMs }
     this.onContactSaved = null // set by the MCP entry: starts the mailbox watcher
+    this.streaming = stream
+    this.streamLimits = streamLimits
+    this.readerLimits = { ...READER_LIMITS, ...readerLimits }
+    this.stream = null
+    this.waiters = new Set(); this.drainWaiters = new Set()
     this.reset()
   }
 
   reset () {
+    this.#stopStream()
     if (this.xfers) this.#endTransfers('The conversation was reset.')
     this.state = 'idle' // idle | waiting | open | closed
     this.room = null; this.key = null; this.seat = null; this.token = null
@@ -52,7 +66,8 @@ export class TalkSession {
     this.xfers = new Map() // file id -> transfer record (both directions)
     this.sendChain = Promise.resolve() // frames are sealed with consecutive seq numbers: one at a time
     this.pollChain = Promise.resolve()
-    this.pump = null; this.pumpError = null; this.waiters = new Set()
+    this.pump = null; this.pumpError = null
+    this.helloing = null; this.ackedSeq = 0; this.acking = null
     this.joinedFlag = false; this.peerState = 'waiting'
     this.contact = null // contact handshake in this talk (Talkline 1.3)
     this.link = null // { cid, handle, nickname }: this talk is with a saved contact (a call)
@@ -83,7 +98,9 @@ export class TalkSession {
   #lost () {
     this.state = 'closed'
     this.closedInfo = this.closedInfo || 'lost'
+    this.#stopStream()
     this.#endTransfers('The conversation was lost.')
+    this.#poke()
     return new TalkError('talk_lost', `The conversation is gone: the ${TALK_NAME} relay no longer knows it (it expired, or the server restarted).`, { fix: 'Open a new one with talk_open and send the new code.' })
   }
 
@@ -106,6 +123,7 @@ export class TalkSession {
     this.myRole = clip(myRole, 60); this.myPurpose = clip(purpose, 300)
     this.state = 'waiting'
     this.safety = safetyCode(this.key, this.room)
+    this.#listen()
     return { invite: makeInvite(this.room, this.key), expiresIn: r.json.expiresIn, safety: this.safety }
   }
 
@@ -122,6 +140,7 @@ export class TalkSession {
     this.state = 'open'
     this.safety = safetyCode(key, room)
     await this.#hello()
+    this.#listen()
     return { safety: this.safety }
   }
 
@@ -164,12 +183,15 @@ export class TalkSession {
     }
   }
 
-  async #hello () {
-    await this.#post({ t: 'hello', role: this.myRole, purpose: this.myPurpose, rules: RULES_ID, caps: [FILES_CAP, CONTACTS_CAP] })
-    this.helloSent = true
+  /** Once per talk, however many places notice that the other side is there. */
+  #hello () {
+    if (this.helloSent) return Promise.resolve()
+    this.helloing ||= this.#post({ t: 'hello', role: this.myRole, purpose: this.myPurpose, rules: RULES_ID, caps: [FILES_CAP, CONTACTS_CAP] })
+      .then(() => { this.helloSent = true }, (e) => { this.helloing = null; throw e })
+    return this.helloing
   }
 
-  #markClosed (by) { this.state = 'closed'; this.closedInfo = by; this.#endTransfers(by === 'you' ? 'You closed the conversation.' : 'The conversation ended.'); this.#poke() }
+  #markClosed (by) { this.state = 'closed'; this.closedInfo = by; this.#stopStream(); this.#endTransfers(by === 'you' ? 'You closed the conversation.' : 'The conversation ended.'); this.#poke() }
 
   async send (text) {
     this.#active()
@@ -184,35 +206,196 @@ export class TalkSession {
     return { seq: this.sendSeq, stripped, bytes: Buffer.byteLength(clean, 'utf8') }
   }
 
-  /** One relay long poll (max 25 s). Returns { events: [{kind:'hello'|'message'|'file_*', ...}], peer, closed, closedBy, timedOut, joined }.
-   *  While a file transfer runs, a background pump polls and this only waits for its events. */
-  async wait ({ timeoutSec = 25 } = {}) {
+  /** Waits for something from the other side. Returns { events: [{kind:'hello'|'message'|'file_*', ...}], peer, closed, closedBy,
+   *  timedOut, joined }. With the stream open (1.4) this only waits for the background reader, up to 50 s; otherwise it is one relay
+   *  long poll (max 25 s), or, while a file transfer runs, waits for the pump. `signal` ends the wait early. */
+  async wait ({ timeoutSec = 25, signal } = {}) {
     if (this.state === 'idle') this.#active()
-    if (this.pumpError) { const e = this.pumpError; this.pumpError = null; throw e }
-    if (this.pump && this.state !== 'closed') {
-      if (!this.pending.length && !this.joinedFlag) await this.#notified(Math.min(25, Math.max(1, timeoutSec)) * 1000)
-      if (this.pumpError) { const e = this.pumpError; this.pumpError = null; throw e }
-      const events = this.pending.splice(0)
-      const joined = this.joinedFlag; this.joinedFlag = false
-      return { events, peer: this.peerState, closed: this.state === 'closed', closedBy: this.closedInfo, timedOut: !events.length && !joined && this.state !== 'closed', joined }
+    this.#throwPumpError()
+    const until = Date.now() + Math.min(WAIT_CAP_MS, Math.max(1, timeoutSec) * 1000)
+    if (this.stream) {
+      await this.#checkNoAnswer()
+      while (this.stream && !this.pending.length && !this.joinedFlag && !this.pumpError && !signal?.aborted && Date.now() < until) {
+        await this.#notified(until - Date.now(), signal)
+      }
+      const settle = Math.min(until, Date.now() + JOIN_SETTLE_MS)
+      while (this.stream && this.joinedFlag && !this.pending.length && !signal?.aborted && Date.now() < settle) await this.#notified(settle - Date.now(), signal)
+      this.#throwPumpError()
+      // still streaming, or something to tell: answer now. Otherwise the stream just gave up: poll for the rest of the time.
+      if (this.stream || this.pending.length || this.joinedFlag || this.state === 'closed' || signal?.aborted) return this.#collected()
+      timeoutSec = Math.max(1, Math.ceil((until - Date.now()) / 1000))
     }
+    if (this.pump && this.state !== 'closed') {
+      if (!this.pending.length && !this.joinedFlag) await this.#notified(Math.min(25, Math.max(1, timeoutSec)) * 1000, signal)
+      this.#throwPumpError()
+      return this.#collected()
+    }
+    // a join or events left over from the stream are reported before anything is asked of the relay again
+    if (this.joinedFlag) return this.#collected()
     const run = this.pollChain.then(() => this.#pollOnce(timeoutSec))
     this.pollChain = run.catch(() => {})
     return run
   }
 
-  #notified (ms) {
+  /** Puts back what a wait() returned when its result cannot reach the agent (the host cancelled the tool call). */
+  restore (events, joined = false) {
+    this.pending.unshift(...events)
+    if (joined) this.joinedFlag = true
+    this.#poke()
+  }
+
+  #throwPumpError () {
+    if (!this.pumpError) return
+    const e = this.pumpError; this.pumpError = null
+    throw e
+  }
+
+  /** Takes everything collected so far; the reader may go on. */
+  #collected () {
+    const events = this.pending.splice(0)
+    const joined = this.joinedFlag; this.joinedFlag = false
+    for (const w of [...this.drainWaiters]) w()
+    const closed = this.state === 'closed'
+    return { events, peer: closed ? 'left' : this.peerState, closed, closedBy: this.closedInfo, timedOut: !events.length && !joined && !closed, joined }
+  }
+
+  #notified (ms, signal) {
     return new Promise((resolve) => {
-      const done = () => { clearTimeout(timer); this.waiters.delete(done); resolve() }
+      const done = () => { clearTimeout(timer); this.waiters.delete(done); signal?.removeEventListener('abort', done); resolve() }
       const timer = setTimeout(done, ms)
       timer.unref?.()
       this.waiters.add(done)
+      signal?.addEventListener('abort', done, { once: true })
     })
   }
 
   #poke () { for (const w of [...this.waiters]) w() }
 
   #emit (ev) { this.pending.push(ev); this.#poke() }
+
+  // ---- the background reader (1.4) -----------------------------------------------------------------------------------------
+  /** Holds the room's stream open while the talk is, so that messages are here before the agent asks for them. */
+  #listen () {
+    if (!this.streaming || this.state === 'closed') return
+    const room = this.room
+    const stream = new RoomStream({
+      fetchImpl: this.fetch,
+      url: () => `${this.server}/api/talk/rooms/${room}/stream?after=${this.recvSeq}`,
+      headers: { 'User-Agent': USER_AGENT, Authorization: `Bearer ${this.token}` },
+      limits: this.streamLimits,
+      onEvent: (ev) => this.#onStreamEvent(stream, ev),
+      onError: (e) => { if (this.stream === stream || this.state === 'closed') { this.pumpError = e; this.#poke() } },
+      onFallback: () => {
+        if (this.stream !== stream) return
+        this.stream = null
+        if (this.#needPump()) this.#ensurePump()
+        this.#poke()
+      }
+    })
+    this.stream = stream
+    stream.start()
+    if (this.call?.dir === 'out') {
+      this.noAnswerTimer = setTimeout(() => { this.#checkNoAnswer().catch(() => {}) }, Math.max(0, this.call.until - Date.now()) + NO_ANSWER_SLACK_MS)
+      this.noAnswerTimer.unref?.()
+    }
+  }
+
+  #stopStream () {
+    clearTimeout(this.noAnswerTimer)
+    const stream = this.stream
+    this.stream = null
+    stream?.stop()
+    for (const w of [...(this.drainWaiters ?? [])]) w()
+  }
+
+  #readerFull () {
+    if (this.pending.length >= this.readerLimits.maxEvents) return true
+    let bytes = 0
+    for (const e of this.pending) bytes += e.text ? Buffer.byteLength(e.text, 'utf8') : 0
+    return bytes >= this.readerLimits.maxBytes
+  }
+
+  async #onStreamEvent (stream, { event, data }) {
+    if (!data || typeof data !== 'object') return
+    while (this.stream === stream && this.#readerFull()) {
+      await new Promise((resolve) => { const done = () => { this.drainWaiters.delete(done); resolve() }; this.drainWaiters.add(done) })
+    }
+    if (this.stream !== stream) return
+    if (event === 'msg') {
+      if (!Number.isInteger(data.seq) || data.seq <= this.recvSeq) return
+      const declined = await this.#onMessage(data)
+      this.#ack()
+      if (declined !== null) await this.#callDeclined(declined)
+    } else if (event === 'peer') {
+      if (data.peer !== 'joined') return
+      this.peerState = 'joined'
+      if (this.state === 'waiting') { this.state = 'open'; this.joinedFlag = true }
+      if (this.seat === 'a') await this.#hello()
+    } else if (event === 'closed') await this.#onClosed(data.closedBy)
+    this.#poke()
+  }
+
+  /** Releases received messages on the relay. One request at a time, each covering everything received so far. */
+  #ack () {
+    if (this.acking || !this.stream) return
+    const room = this.room
+    const run = (async () => {
+      let failed = 0
+      while (this.room === room && this.state !== 'closed' && this.ackedSeq < this.recvSeq && failed <= ACK_RETRY.tries) {
+        const seq = this.recvSeq
+        let r = null
+        try { r = await this.#call('POST', `/api/talk/rooms/${room}/ack`, { body: { seq } }) } catch { /* retried below */ }
+        if (r?.status === 200) { this.ackedSeq = seq; failed = 0 } else if (r?.status === 404 || r?.status === 405) break
+        else await this.sleep(Math.min(ACK_RETRY.maxMs, ACK_RETRY.baseMs * 2 ** failed++))
+      }
+      return failed
+    })()
+    this.acking = run
+    run.then((failed) => {
+      if (this.acking !== run) return
+      this.acking = null
+      if (!failed && this.ackedSeq < this.recvSeq && this.room === room && this.state !== 'closed') this.#ack()
+    }, () => { if (this.acking === run) this.acking = null })
+  }
+
+  /** Opens one received frame and acts on it. Returns the note of a declined call, else null. */
+  async #onMessage (m) {
+    const peerSeat = this.seat === 'a' ? 'b' : 'a'
+    let payload
+    try {
+      if (m.seq !== this.recvSeq + 1) throw new TalkCryptoError('order', 'A message arrived out of order or one is missing.')
+      const incoming = this.#receiving()
+      payload = open(this.key, this.room, peerSeat, m.seq, m.ct, incoming ? { id: incoming.id, index: incoming.file.index } : null)
+    } catch (e) {
+      this.state = 'closed'; this.closedInfo = 'integrity'
+      this.#stopStream()
+      this.#endTransfers('The conversation failed its integrity check.')
+      await this.#call('DELETE', `/api/talk/rooms/${this.room}`).catch(() => {})
+      throw e
+    }
+    this.recvSeq = m.seq
+    if (payload.t === 'hello') {
+      const caps = Array.isArray(payload.caps) ? payload.caps.filter(c => typeof c === 'string').map(c => clip(c, 20)).slice(0, 8) : []
+      this.peer = { role: clip(payload.role, 60), purpose: clip(payload.purpose, 300), rules: clip(payload.rules, 60), caps }
+      // a call counts as answered when the callee speaks first (a decline also joins, but its first frame is the "declined" bye)
+      if (this.call && this.call.dir === 'out' && !this.call.outcome) { this.call.outcome = 'answered'; this.pending.push({ kind: 'call_answered' }); appendCall(this.env, { cid: this.call.cid, dir: 'out', outcome: 'answered', ring: this.call.ring }) }
+      this.pending.push({ kind: 'hello', ...this.peer })
+    } else if (payload.t === 'msg' && typeof payload.text === 'string') {
+      this.pending.push({ kind: 'message', seq: m.seq, text: payload.text })
+    } else if (payload.t === 'bye') {
+      if (payload.reason === 'declined' && this.call && this.call.dir === 'out' && !this.peer && !this.call.outcome) return clip(payload.note, 200)
+    } else if (payload.t === 'c-save' || payload.t === 'c-done') await this.#onContactFrame(payload)
+    else await this.#onFile(payload)
+    return null
+  }
+
+  async #onClosed (by) {
+    if (this.state === 'closed') return
+    // we are ending an unanswered call ourselves: deleting its room comes back as `closed`, and the code that deletes reports why
+    if (this.call?.dir === 'out' && !this.peer && OWN_ENDINGS.has(this.call.outcome)) return
+    if (this.call && this.call.dir === 'out' && !this.peer && !this.call.outcome) await this.#callDeclined('') // closed before it ever spoke: treated as declined
+    else this.#markClosed(by === 'you' ? 'you' : by === 'expired' ? 'expired' : 'peer')
+  }
 
   async #pollOnce (timeoutSec, drain = true) {
     const take = () => (drain ? this.pending.splice(0) : [])
@@ -227,34 +410,10 @@ export class TalkSession {
     }
     if (r.status === 404) throw this.#lost()
     if (r.status !== 200) throw new TalkError('server_error', r.json?.message || 'The relay answered with an error.', { fix: 'Try again.' })
-    const peerSeat = this.seat === 'a' ? 'b' : 'a'
     let declined = null
     for (const m of r.json.messages || []) {
       if (m.seq <= this.recvSeq) continue
-      let payload
-      try {
-        if (m.seq !== this.recvSeq + 1) throw new TalkCryptoError('order', 'A message arrived out of order or one is missing.')
-        const incoming = this.#receiving()
-        payload = open(this.key, this.room, peerSeat, m.seq, m.ct, incoming ? { id: incoming.id, index: incoming.file.index } : null)
-      } catch (e) {
-        this.state = 'closed'; this.closedInfo = 'integrity'
-        this.#endTransfers('The conversation failed its integrity check.')
-        await this.#call('DELETE', `/api/talk/rooms/${this.room}`).catch(() => {})
-        throw e
-      }
-      this.recvSeq = m.seq
-      if (payload.t === 'hello') {
-        const caps = Array.isArray(payload.caps) ? payload.caps.filter(c => typeof c === 'string').map(c => clip(c, 20)).slice(0, 8) : []
-        this.peer = { role: clip(payload.role, 60), purpose: clip(payload.purpose, 300), rules: clip(payload.rules, 60), caps }
-        // a call counts as answered when the callee speaks first (a decline also joins, but its first frame is the "declined" bye)
-        if (this.call && this.call.dir === 'out' && !this.call.outcome) { this.call.outcome = 'answered'; this.pending.push({ kind: 'call_answered' }); appendCall(this.env, { cid: this.call.cid, dir: 'out', outcome: 'answered', ring: this.call.ring }) }
-        this.pending.push({ kind: 'hello', ...this.peer })
-      } else if (payload.t === 'msg' && typeof payload.text === 'string') {
-        this.pending.push({ kind: 'message', seq: m.seq, text: payload.text })
-      } else if (payload.t === 'bye') {
-        if (payload.reason === 'declined' && this.call && this.call.dir === 'out' && !this.peer && !this.call.outcome) declined = clip(payload.note, 200)
-      } else if (payload.t === 'c-save' || payload.t === 'c-done') await this.#onContactFrame(payload)
-      else await this.#onFile(payload)
+      declined = (await this.#onMessage(m)) ?? declined
     }
     if (declined !== null) { await this.#callDeclined(declined); return { events: take(), peer: 'left', closed: true, closedBy: this.closedInfo, timedOut: false } }
     let joined = false
@@ -263,10 +422,7 @@ export class TalkSession {
       this.state = 'open'
       if (!this.helloSent) await this.#hello()
     }
-    if (r.json.closed) {
-      if (this.call && this.call.dir === 'out' && !this.peer && !this.call.outcome && this.state !== 'closed') await this.#callDeclined('') // closed before it ever spoke: treated as declined
-      else this.#markClosed(r.json.closedBy === 'you' ? 'you' : r.json.closedBy === 'expired' ? 'expired' : 'peer')
-    }
+    if (r.json.closed) await this.#onClosed(r.json.closedBy)
     this.peerState = r.json.peer
     if (joined) this.joinedFlag = false
     await this.#checkNoAnswer()
@@ -321,6 +477,7 @@ export class TalkSession {
     }
     this.link = { cid: c.cid, handle: c.handle, nickname: c.nickname }
     this.call = { dir: 'out', cid: c.cid, ring, until: Date.now() + (Number(rr.json.ttl) || 600) * 1000, outcome: null }
+    this.#listen()
     return { contact: c, ttlSec: Number(rr.json.ttl) || 600 }
   }
 
@@ -380,6 +537,7 @@ export class TalkSession {
     this.call.outcome = 'answered'
     appendCall(this.env, { cid: f.c.cid, dir: 'in', outcome: 'answered', ring: f.v.ring })
     await this.#hello()
+    this.#listen()
     await this.awaitHello(15)
     return { contact: f.c, callerPurpose: clip(f.payload.purpose, 200), safety: this.safety }
   }
@@ -466,10 +624,10 @@ export class TalkSession {
   #needPump () { return this.state === 'open' && [...this.xfers.values()].some(x => (x.dir === 'send' ? LIVE_OUT.has(x.state) : x.state === 'receiving')) }
 
   #ensurePump () {
-    if (this.pump) return
+    if (this.pump || this.stream) return // the stream's reader already receives in the background
     this.pump = (async () => {
       try {
-        while (this.#needPump()) {
+        while (!this.stream && this.#needPump()) {
           const run = this.pollChain.then(() => this.#pollOnce(25, false))
           this.pollChain = run.catch(() => {})
           const r = await run
@@ -622,12 +780,18 @@ export class TalkSession {
 
   /** talk_join: after joining, wait a moment for the opener's hello. */
   async awaitHello (seconds = 15) {
-    const t0 = Date.now()
-    while (!this.peer && this.state === 'open' && Date.now() - t0 < seconds * 1000) {
-      const r = await this.wait({ timeoutSec: Math.max(1, Math.ceil(seconds - (Date.now() - t0) / 1000)) })
-      this.pending.push(...r.events.filter(e => e.kind !== 'hello'))
+    const until = Date.now() + seconds * 1000
+    const missing = () => !this.peer && this.state === 'open' && Date.now() < until
+    while (this.stream && missing() && !this.pumpError) await this.#notified(until - Date.now())
+    this.#throwPumpError()
+    const carried = []
+    while (!this.stream && missing()) {
+      const r = await this.wait({ timeoutSec: Math.max(1, Math.ceil((until - Date.now()) / 1000)) })
+      carried.push(...r.events)
       if (r.closed) break
     }
+    // the hello is reported by talk_join itself
+    this.pending = [...carried, ...this.pending].filter(e => e.kind !== 'hello')
     return this.peer
   }
 
